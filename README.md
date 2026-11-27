@@ -299,6 +299,8 @@ plaatsingspoging, met het opname-ID, de foutfase en de herstelstatus van het
 klembord. Zo verdwijnt een mislukking niet achter een latere geslaagde poging.
 Het log wordt begrensd op circa 30 dagen, maximaal 5.000 recente regels en een
 begrensd leesvenster van 8 MB. Het bevat geen transcriptie- of klembordinhoud.
+`logs/desktop-gestures.jsonl` bewaart met dezelfde grenzen per druk of loslaten van
+de sneltoets wat Flow Lab ermee deed. Het bevat geen tekst en geen andere toetsen.
 Een kort bezet klembord wordt vóór de ene plakpoging maximaal 0,5 seconde
 opnieuw geopend; er wordt geen tweede plakcommando verstuurd.
 Sommige chatvelden melden via Windows extra hinttekst. Flow Lab controleert

@@ -59,3 +59,62 @@ def test_page_and_security_headers():
     r=TestClient(app).get('/')
     assert r.status_code==200 and 'Klaar om te gebruiken' in r.text
     assert "frame-ancestors 'none'" in r.headers['Content-Security-Policy']
+
+def test_rejected_format_reason_survives_api_and_history(monkeypatch):
+    import engines
+    from types import SimpleNamespace as NS
+    source='Het tarief is 340 euro. We spreken om kwart af.'
+    candidate='Het tarief is 341 euro. We spreken om kwart over negen af.'
+    async def ensure(*args):return 'http://local-only'
+    class Client:
+        def __init__(self,*a,**kw):pass
+        async def __aenter__(self):return self
+        async def __aexit__(self,*args):pass
+        async def post(self,*args,**kw):
+            return NS(status_code=200,json=lambda:{'choices':[{'finish_reason':'stop','message':{'content':candidate}}]})
+    monkeypatch.setattr(engines.workers,'ensure',ensure)
+    monkeypatch.setattr(engines.httpx,'AsyncClient',Client)
+    client=TestClient(app)
+    response=client.post('/api/format',headers={'Origin':f'http://127.0.0.1:{engines.APP_PORT}'},json={'text':source,'formatter':'local'})
+    assert response.status_code==200,response.text
+    result=response.json()
+    assert result['guard_reason']=='new_number'
+    assert 'cijferwaarde' in result['warning'] and result['text']==source
+    assert 'candidate' not in result
+    saved=client.get('/api/history').json()['items'][0]
+    assert saved['metadata']['guard_reason']=='new_number'
+    assert saved['metadata']['warning']==result['warning']
+    assert 'candidate' not in saved['metadata']
+
+def test_all_guard_codes_have_safe_human_explanations():
+    from engines import GUARD_MESSAGES,guard_warning
+    for code in GUARD_MESSAGES:
+        assert 'De oorspronkelijke tekst is behouden.' in guard_warning(code)
+        assert code not in guard_warning(code)
+    assert 'inhoudscontrole' in guard_warning('unexpected')
+
+def test_guard_reason_reaches_live_recording_and_clip_results(monkeypatch):
+    import app as routes
+    import engines
+    source='Fictieve tekst met bedrag 340 euro.'
+    async def prepare(*args):pass
+    async def ensure(*args):return 'inprocess://test'
+    async def transcribe(*args):return source
+    async def formatted(*args,**kwargs):
+        return {'text':source,'ms':1,'warning':engines.guard_warning('new_number'),'guard_reason':'new_number'}
+    monkeypatch.setattr(routes,'prepare_local',prepare)
+    monkeypatch.setattr(routes,'local_transcribe',transcribe)
+    monkeypatch.setattr(routes,'format_text',formatted)
+    with TestClient(app) as client:
+        with client.websocket_connect('/api/record',headers={'Origin':f'http://127.0.0.1:{engines.APP_PORT}'}) as ws:
+            ws.send_json({'engine':'parakeet','formatter':'local'});ws.receive_json()
+            ws.send_bytes(b'\x00\x10'*24000);ws.send_json({'type':'stop'})
+            ws.receive_json();result=ws.receive_json()
+            assert result['guard_reason']=='new_number' and 'cijferwaarde' in result['warning']
+        assert client.get('/api/history').json()['items'][0]['metadata']['guard_reason']=='new_number'
+    monkeypatch.setattr(engines,'prepare_local',prepare)
+    monkeypatch.setattr(engines.workers,'ensure',ensure)
+    monkeypatch.setattr(engines,'local_transcribe',transcribe)
+    monkeypatch.setattr(engines,'format_text',formatted)
+    result=asyncio.run(engines.run_clip(b'\x00\x10'*24000,'parakeet','local'))
+    assert result['guard_reason']=='new_number' and result['text']==source

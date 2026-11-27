@@ -45,6 +45,7 @@ class CompactOverlay:
     def click(self,event):
         if self.proposal and 73<=event.y<=106:
             action='accept' if 16<=event.x<=193 else 'ignore' if 205<=event.x<=404 else None
+            if self.proposal.get('state')=='learned':action={'accept':'dismiss','ignore':'undo'}.get(action)
             if action and self.review:self.review(self.proposal,action)
             return
         x=event.x-(self.width-self.WIDTH)/2
@@ -112,12 +113,15 @@ class CompactOverlay:
             else:self.rounded(0,0,self.width-1,detail_height,'#242b26')
             if self.proposal:
                 hint=self.proposal['mode']=='hint';word=self.proposal['right']
-                title=('Als spellinghint onthouden?' if hint else 'Deze correctie onthouden?')
+                learned=self.proposal.get('state')=='learned'
+                title='Geleerd' if learned else 'Als spellinghint onthouden?' if hint else 'Deze correctie onthouden?'
                 c.create_text(16,16,text=title,anchor='w',fill='#e4e9e5',font=('Segoe UI',10,'bold'))
                 shorten=lambda value:value if len(value)<=30 else value[:27]+'...'
                 c.create_text(16,44,text=word if hint else shorten(self.proposal['wrong'])+' → '+shorten(word),anchor='w',width=388,fill='#e4e9e5',font=('Segoe UI',10))
-                for x,label,color in ((16,'Onthouden','#13a582'),(205,'Niet leren','#353b37')):
+                labels=('Oké','Ongedaan maken') if learned else ('Onthouden','Niet leren')
+                for x,label,color in ((16,labels[0],'#13a582'),(205,labels[1],'#353b37')):
                     self.rounded(x,73,177 if x==16 else 199,33,color)
                     c.create_text(x+(177 if x==16 else 199)/2,89,text=label,fill='#ffffff',font=('Segoe UI',9))
-                c.create_text(210,65,text='Geen vaste vervanging' if hint else 'Vaste vervanging voor deze schrijfwijze',fill='#aab9b0',font=('Segoe UI',8))
+                note='Werkt vanaf je volgende dictaat' if learned else 'Geen vaste vervanging' if hint else 'Vaste vervanging voor deze schrijfwijze'
+                c.create_text(210,65,text=note,fill='#aab9b0',font=('Segoe UI',8))
             else:c.create_text(self.width/2,detail_height/2,text=self.text,width=self.width-24,fill='#e4e9e5',font=('Segoe UI',9))

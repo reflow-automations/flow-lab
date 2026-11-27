@@ -42,9 +42,13 @@ def test_native_window_library_history_roundtrip(monkeypatch,tk_window,formatter
         dictionary=window.editors['dictionary']
         dictionary.value.insert('1.0','Voorbeeldnaam');dictionary.aliases.insert('1.0','voorbeeld naam');dictionary.save()
         assert any(e['value']=='Voorbeeldnaam' for e in storage.entries('dictionary'))
-        history_id=storage.add_history('ruw','Twee\n\nalinea’s',{})
+        warning='Opmaak afgewezen: De opmaak bevatte een nieuwe cijferwaarde. De oorspronkelijke tekst is behouden.'
+        history_id=storage.add_history('ruw','Twee\n\nalinea’s',{'warning':warning,'guard_reason':'new_number'})
         window.load_history();window.history_tree.selection_set(history_id);window.select_history()
         assert window.history_text.get('1.0','end-1c')=='Twee\n\nalinea’s'
+        assert window.history_warning.get()==warning
+        window.load_history()
+        assert window.history_warning.get()==''
         window.hide();assert window.root.state()=='withdrawn'
         assert len(window.notebook.tabs())==7
         from correction_learning import Repository,candidates
@@ -163,6 +167,18 @@ def test_learning_card_does_not_request_focus_and_routes_clicks(tk_window):
     overlay.click(NS(x=260,y=90));assert calls[-1]==(proposal,'ignore')
     overlay.render('recording',[])
     assert overlay.proposal is None
+
+
+def test_learned_card_offers_dismiss_and_undo(tk_window):
+    from compact_overlay import CompactOverlay
+    from types import SimpleNamespace as NS
+    root=tk_window;calls=[];overlay=CompactOverlay(root,lambda:None,lambda:None,lambda:None)
+    proposal={'wrong':'Lunaaro','right':'Lunaro','mode':'auto','state':'learned'}
+    overlay.offer(proposal,lambda p,a:calls.append(a))
+    texts=[overlay.canvas.itemcget(item,'text') for item in overlay.canvas.find_all() if overlay.canvas.type(item)=='text']
+    assert 'Geleerd' in texts and 'Ongedaan maken' in texts and 'Lunaaro → Lunaro' in texts
+    overlay.click(NS(x=80,y=90));overlay.click(NS(x=260,y=90))
+    assert calls==['dismiss','undo']
 
 
 def test_proposal_stays_fixed_during_hover_idle_ticks_and_closes_once(tk_window):

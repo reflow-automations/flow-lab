@@ -55,7 +55,7 @@ class TextInput(BaseModel):
     paragraphs:str='normaal'
 
 def remember(result,raw,source,engine,formatter,style,paragraphs,duration=None,recording_id=None):
-    metadata={k:result.get(k) for k in ('asr_ms','format_ms','after_stop_ms','warning','snippets')}
+    metadata={k:result.get(k) for k in ('asr_ms','format_ms','after_stop_ms','warning','snippets','guard_reason','guard_reasons')}
     metadata.update({'source':source,'engine':engine,'formatter':formatter,'style':style,'paragraphs':paragraphs,'duration_s':duration})
     result['history_id']=storage.add_history(raw,result['text'],metadata,identifier=recording_id)
     return result
@@ -263,7 +263,7 @@ async def record(ws:WebSocket):
                 except Exception as exc:
                     reason=str(exc)[:200] if isinstance(exc,RuntimeError) else 'Opmaak mislukt.'
                     formatted={'text':raw,'ms':0,'warning':reason+' De herkende tekst is behouden; controleer en kopieer deze zelf.'}
-                return {'type':'done','raw':raw,'text':formatted['text'],'asr_ms':round(asr_ms,1),'format_ms':formatted['ms'],'after_stop_ms':round((time.perf_counter()-stopped)*1000,1),'warning':formatted['warning'],'snippets':formatted.get('snippets',[])}
+                return {'type':'done','raw':raw,'text':formatted['text'],'asr_ms':round(asr_ms,1),'format_ms':formatted['ms'],'after_stop_ms':round((time.perf_counter()-stopped)*1000,1),'warning':formatted['warning'],'guard_reason':formatted.get('guard_reason'),'guard_reasons':formatted.get('guard_reasons',[]),'snippets':formatted.get('snippets',[])}
             async def cancelled():
                 while True:
                     event=await ws.receive()

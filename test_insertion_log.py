@@ -25,6 +25,13 @@ def test_retention_bounds_and_damaged_line(tmp_path,monkeypatch):
     rows=[json.loads(line) for line in (tmp_path/'desktop-insertions.jsonl').read_text().splitlines()]
     assert [row['time'] for row in rows]==[101,102]
 
+def test_gesture_log_keeps_only_safe_fields_and_is_pruned(tmp_path):
+    journal.write_gesture(tmp_path,{'time':100,'event':'down','state':'idle','mode':'hold','result':'start','keys':'private'})
+    row=json.loads((tmp_path/'desktop-gestures.jsonl').read_text())
+    assert row=={'time':100,'event':'down','state':'idle','mode':'hold','result':'start'}
+    journal.prune_reports(tmp_path,now=100+journal.RETENTION_SECONDS+1,force=True)
+    assert not (tmp_path/'desktop-gestures.jsonl').read_text().strip()
+
 def test_previous_last_report_is_preserved_once(tmp_path):
     (tmp_path/'desktop-last-insertion.json').write_text(json.dumps({'time':100,'status':'blocked'}))
     journal.prune_reports(tmp_path,now=101,force=True)

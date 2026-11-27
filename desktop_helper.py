@@ -23,7 +23,7 @@ from dictation_gesture import DictationGesture
 from compact_overlay import CompactOverlay
 from limits import MAX_SECONDS,SESSION_TIMEOUT_SECONDS,AudioBudget
 from recovery import RecoveryStore,wav_bytes
-from insertion_log import write_report,prune_reports
+from insertion_log import write_report,prune_reports,write_learning,write_gesture
 from correction_learning import Repository as LearningRepository
 from correction_watch import Watcher as CorrectionWatcher
 
@@ -57,6 +57,8 @@ def settings():
     except (ValueError,AttributeError):defaults['hotkey']='ctrl-shift-space'
     defaults['auto_learn']=defaults.get('auto_learn') is True
     return defaults
+
+SHORT_PRESS_BYTES=48000  # 1 second of PCM16 mono at 24 kHz
 
 def amplitude(pcm):
     import array
@@ -217,7 +219,8 @@ class Desktop:
         self.levels = deque([0.] * 23, maxlen=23)
         self.uia = w.UiaWorker()
         self.learner=CorrectionWatcher(w.UiaWorker,w.learning_snapshot,LearningRepository(),
-                                      lambda:self.config.get('auto_learn',False),lambda status:self.events.put(('learning_update',status)))
+                                      lambda:self.config.get('auto_learn',False),lambda status:self.events.put(('learning_update',status)),
+                                      self.report_learning)
         try:C.windll.shell32.SetCurrentProcessExplicitAppUserModelID('Reflow.FlowLab')
         except OSError:pass
         self.root = tk.Tk()
@@ -387,6 +390,49 @@ class Desktop:
                 self.current.stop.set()
             self.display('Tekst opmaken...')
 
+    def check_hook(self):
+        """Self-repair: the shortcut is physically held but our keyboard hook saw nothing.
+
+        Windows silently removes a low-level hook after one slow callback, while
+        RegisterHotKey and our status keep saying the shortcut is active."""
+        hotkeys=getattr(self,'hotkeys',None)
+        if self.test or not hotkeys or not getattr(hotkeys,'registered',False):
+            self.chord_held_since=None;return
+        now=time.monotonic()
+        if not hotkeys.thread.is_alive():
+            if now-getattr(self,'hotkeys_restarted',0)>5:
+                self.hotkeys_restarted=now;self.log_gesture('hotkey_thread','restarted')
+                self.hotkeys=w.Hotkeys(self.events,self.config['hotkey'])
+            return
+        pending=getattr(self,'rehook_sent',None)
+        if pending and now-pending>1.5 and getattr(hotkeys,'rehook_done',0)<pending:
+            # The hook thread never handled our command: it is stuck, so replace it entirely.
+            self.rehook_sent=None;self.log_gesture('hotkey_thread','stuck_restart',hotkeys)
+            hotkeys.registered=False;self.hotkeys=w.Hotkeys(self.events,self.config['hotkey'])
+            return
+        if not w.chord_held(hotkeys.key):self.chord_held_since=None;return
+        since=getattr(self,'chord_held_since',None)
+        if since is None:self.chord_held_since=now;self.hook_checked=False;return
+        if self.hook_checked or now-since<0.15:return
+        self.hook_checked=True
+        # Judge by what reached us (a chord edge), not by "the hook saw some key".
+        # On 26 Nov 2026 the shortcut stopped for hours while the old check
+        # (any key seen recently) never fired once; a stuck chord state in a
+        # live hook would look exactly like that.
+        if getattr(self,'last_edge',0)>=since-0.3 or self.gesture.mode!='idle' or self.state!='idle' or self.settings_are_open():return
+        cause='hook_silent' if hotkeys.last_event<since-0.3 else 'chord_unseen'
+        self.log_gesture(cause,'rehook',hotkeys)
+        self.rehook_sent=now
+        hotkeys.command('rehook',None)
+
+    def log_gesture(self,event,result,hotkeys=None):
+        report={'event':event,'state':self.state,'mode':self.gesture.mode,'result':result}
+        if hotkeys is not None:
+            try:report['hook']=hotkeys.diagnostics()
+            except Exception:pass
+        try:write_gesture(ROOT/'logs',report)
+        except OSError:pass
+
     def gesture_actions(self,actions):
         for action in actions:
             if action=='start':self.start()
@@ -481,13 +527,19 @@ class Desktop:
         ident = self.ident
         self.root.after(delay_ms, lambda: w.show(self.hwnd, 0) if self.ident==ident and not self.current and not self.overlay.proposal else None)
 
+    def report_learning(self,report):
+        try:write_learning(ROOT/'logs',report)
+        except OSError:pass
+
     def show_learning_proposal(self,proposal):
-        if self.state!='idle' or not self.learner.is_current(proposal) or w.foreground()!=proposal['hwnd']:return
+        # A detached card (learned, or the last edit before sending) may outlive the field.
+        same_window=lambda:proposal.get('detached') or w.foreground()==proposal['hwnd']
+        if self.state!='idle' or not self.learner.is_current(proposal) or not same_window():return
         self.overlay.offer(proposal,lambda p,a:self.events.put(('learning_review',p,a)))
         self.display('')
         def check():
             if self.overlay.proposal is not proposal:return
-            if self.state!='idle' or not self.learner.is_current(proposal) or w.foreground()!=proposal['hwnd']:
+            if self.state!='idle' or not self.learner.is_current(proposal) or not same_window():
                 self.overlay.clear_proposal()
                 if self.state=='idle':w.show(self.hwnd,0)
                 return
@@ -520,7 +572,10 @@ class Desktop:
         backup = None; own_sequence = None
         ok = False; complete=False; paste_sent=False; reason = 'Geen tekst ontvangen'
         try:
-            if not text: return
+            if not text:
+                if getattr(session,'pcm',None) is not None and len(session.pcm)<SHORT_PRESS_BYTES:
+                    reason='Te kort ingedrukt. Houd vast terwijl je praat, of druk twee keer snel.'
+                return
             if result.get('warning'):
                 reason = 'Controleer de tekst in de geschiedenis; zelf kopiëren'; return
             for _ in range(100):
@@ -636,14 +691,14 @@ class Desktop:
                             if self.state=='idle':w.show(self.hwnd,0)
                         continue
                     if self.control_window and self.control_window.exists():
-                        if args[0]=='stalled':self.control_window.learning_status.set('Leren gepauzeerd: dit tekstvak reageerde te langzaam. Herstart Flow Lab om opnieuw te proberen.')
+                        if args[0]=='stalled':self.control_window.learning_status.set('Leren pauzeert 5 minuten: tekstvakken reageerden drie keer achter elkaar te langzaam. Daarna probeert Flow Lab het vanzelf opnieuw.')
                         elif self.config.get('auto_learn'):
                             self.control_window.learning_status.set('Een correctie is geleerd of staat klaar als voorstel. Bekijk Geleerd in het Flow Lab-venster.')
                             if self.control_window.notebook.select()==str(self.control_window.tabs['learning']):self.control_window.load_learning()
                     continue
                 if kind == 'learning_review':
                     proposal,action=args
-                    if w.foreground()==proposal['hwnd']:self.learner.request_review(proposal,action)
+                    if proposal.get('detached') or w.foreground()==proposal['hwnd']:self.learner.request_review(proposal,action)
                     if self.overlay.proposal is proposal:
                         self.overlay.clear_proposal()
                         if self.state=='idle':w.show(self.hwnd,0)
@@ -687,6 +742,10 @@ class Desktop:
                     if self.control_window and self.control_window.exists():self.control_window.settings_status.set(args[0])
                     else:self.display(args[0]);self.hide_later()
                     continue
+                if kind == 'hook_restored':
+                    self.rehook_sent=None
+                    self.log_gesture('hook_restored','ok_continue' if args[1] else 'ok' if args[0] else 'failed')
+                    continue
                 if kind == 'replay_ready':
                     self.replay_key,self.replay_registered=args
                     self.write_state()
@@ -700,9 +759,13 @@ class Desktop:
                     elif self.current: self.stop()
                     continue
                 if kind == 'gesture':
-                    if self.settings_are_open():self.gesture.reset();continue
-                    if self.state in ('processing','inserting'):continue
-                    self.gesture_actions(self.gesture.feed(args[0],args[1]));continue
+                    self.last_edge=time.monotonic()
+                    if args[0]=='blocked':self.log_gesture(args[0],'extra_key_held');continue
+                    if self.settings_are_open():self.log_gesture(args[0],'settings_open');self.gesture.reset();continue
+                    if self.state in ('processing','inserting'):self.log_gesture(args[0],'busy');continue
+                    actions=self.gesture.feed(args[0],args[1])
+                    self.log_gesture(args[0],','.join(actions) or 'no_action')
+                    self.gesture_actions(actions);continue
                 if not args or args[0] != self.ident: continue
                 args = args[1:]
                 if kind == 'recovery_note':self.remember_status(args[0]);continue
@@ -757,12 +820,12 @@ class Desktop:
                     threading.Thread(target=self.insert,args=(self.current,args[0]),daemon=True).start()
                 elif kind == 'inserted':
                     target=getattr(self.current,'target',None)
-                    if target and target.learning_requested and target.learning_basis:
-                        self.learner.begin(target.hwnd,target.runtime,target.learning_basis,getattr(self.current,'recording_id',None))
+                    if target and target.learning_requested:
+                        self.learner.begin(target.hwnd,target.runtime,target.learning_basis or target.learning_spec,getattr(self.current,'recording_id',None))
                     hide_delay=700 if args[0] or getattr(self.current,'paste_sent',False) else 15000
                     timings=getattr(self.current,'timings',{})
                     timing=timings.get('release_to_verified_ms',timings.get('release_to_complete_text_ms'))
-                    message='Geplaatst in het gekozen tekstvak.' if args[0] else args[1]+' Je tekst blijft hieronder beschikbaar.'
+                    message='Geplaatst in het gekozen tekstvak.' if args[0] else args[1]+(' Je tekst blijft hieronder beschikbaar.' if self.last_text else '')
                     if args[0] and timing is not None:message+=f' {timing/1000:.2f} s van loslaten tot bevestigd plaatsen.'
                     self.remember_status(message)
                     self.gesture.reset()
@@ -780,6 +843,7 @@ class Desktop:
                     self.display('Opname bewaard. Opnieuw verwerken in Flow Lab > Dicteren.' if pending else args[0][:95]); self.hide_later(15000)
                     if self.control_window and self.control_window.exists():self.control_window.refresh_home()
                     if self.test: self.tests['error']=args[0]; self.finish_test()
+            self.check_hook()
             self.gesture_actions(self.gesture.tick(time.monotonic()))
             self.overlay.render(self.state,self.levels,self.gesture.mode=='locked')
             if self.current and self.state=='recording' and not self.test and time.monotonic()-self.current.last_sound>5:

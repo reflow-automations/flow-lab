@@ -13,6 +13,10 @@ QUOTES=re.compile(r'"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<!\w)\x27[^\x27\
 COMMON=set('ik jij je hij zij ze wij we jullie u het de een en of maar want dus dat dit die deze is was zijn waren heb heeft hebben kan kunnen wil willen moet moeten niet wel geen misschien zeker morgen gisteren vandaag maandag dinsdag woensdag donderdag vrijdag zaterdag zondag ja nee betaald betalen werkt werken dag tijd naam woord term you me my your he she we they it the a an and or but because this that is was are were have has can could would should will not yes no maybe tomorrow today yesterday higher lower right wrong'.split())
 COMMON.update('mijn jouw uw haar hun ons onze iedere elk welke your our their its'.split())
 
+def squash(text):
+    """Rich editors rewrite paragraph whitespace; words and punctuation stay exact."""
+    return re.sub(r'\s+',lambda m:'\n' if '\n' in m[0] or '\r' in m[0] else ' ',text).strip()
+
 def basis_for_placement(actual,dictated,prefix,suffix):
     actual=actual.replace('\r\n','\n').replace('\r','\n').rstrip('\n')
     dictated=dictated.replace('\r\n','\n').replace('\r','\n').rstrip('\n')
@@ -21,10 +25,17 @@ def basis_for_placement(actual,dictated,prefix,suffix):
     if actual==expected and actual[len(prefix):len(prefix)+len(dictated)]==dictated:start=len(prefix)
     elif actual==dictated:start=0
     elif actual.count(dictated)==1 and actual.split()==expected.split():start=actual.index(dictated)
+    elif actual.split()==expected.split():
+        # Only whitespace differs, e.g. ProseMirror paragraphs. Compare squashed text from now on.
+        actual,dictated=squash(actual),squash(dictated)
+        if not dictated or actual.count(dictated)!=1:return None
+        start=actual.index(dictated)
+        return {'original':dictated,'prefix':actual[:start],'suffix':actual[start+len(dictated):],'squash':True}
     else:return None
     return {'original':dictated,'prefix':actual[:start],'suffix':actual[start+len(dictated):]}
 
 def own_region(basis,current):
+    if basis.get('squash'):current=squash(current)
     prefix=basis['prefix'];suffix=basis['suffix']
     if not current.startswith(prefix) or (suffix and not current.endswith(suffix)):return None
     end=len(current)-len(suffix) if suffix else len(current)
@@ -63,30 +74,46 @@ def name_span(before,after,left,right,i,j,k,l,catalog):
             return i-1,j,k-1,l
     return i,j,k,l
 
-def candidates(before,after,catalog):
-    """Only small replacements in the owned passage; additions alone never teach."""
-    if len(before)>24000 or len(after)>26000 or not after.strip():return []
+def candidates(before,after,catalog,reasons=None):
+    """Only small replacements in the owned passage; additions alone never teach.
+    Skipped blocks add a text-free reason code to `reasons` for diagnostics."""
+    note=reasons.append if reasons is not None else lambda _:None
+    if len(before)>24000 or len(after)>26000:note('too_long');return []
+    if not after.strip():note('field_empty');return []
     left=list(WORD.finditer(before));right=list(WORD.finditer(after))
-    if not left or not right:return []
+    if not left or not right:note('no_words');return []
     ops=SequenceMatcher(None,[m[0] for m in left],[m[0] for m in right],autojunk=False).get_opcodes()
     changed=[op for op in ops if op[0]!='equal']
-    if len(changed)>3:return []
-    if any(tag=='delete' or (tag=='insert' and i<len(left)) for tag,i,j,k,l in changed):return []
+    if not changed:note('no_word_change');return []
+    if len(changed)>4:note('too_many_changes');return []
     quotes_left=[m.span() for m in QUOTES.finditer(before)];quotes_right=[m.span() for m in QUOTES.finditer(after)]
     results=[]
     for tag,i,j,k,l in changed:
+        # A deleted or inserted word elsewhere no longer cancels the other corrections.
+        if tag!='replace':
+            if tag=='delete' or i<len(left):note('words_added_or_removed')
+            continue
         # Correcting the final name and then continuing to type is one diff block.
         # Only a known canonical spelling can bound that correction reliably.
-        if tag=='replace' and j==len(left) and 1<=j-i<=2 and l-k>2:
+        if j==len(left) and 1<=j-i<=2 and l-k>2:
             for length in (2,1):
                 proposed=after[right[k].start():right[k+length-1].end()]
                 if any(row['enabled'] and storage.alias_key(row['value'])==storage.alias_key(proposed) for row in catalog):
                     l=k+length;break
-        if tag!='replace' or not 1<=j-i<=2 or not 1<=l-k<=2:continue
+        # "eigenlijk Lunaaro" -> "Lunaro": an unrelated neighbour was deleted (or added),
+        # it is not part of the name. A real split/merge keeps both parts similar.
+        if (j-i,l-k) in ((2,1),(1,2)):
+            pair,single=(left[i:j],right[k][0]) if j-i==2 else (right[k:l],left[i][0])
+            likeness=[SequenceMatcher(None,storage.alias_key(m[0]),storage.alias_key(single)).ratio() for m in pair]
+            if max(likeness)>=.55 and min(likeness)<.4:
+                drop_first=likeness[0]<likeness[1]
+                if j-i==2:i,j=(i+1,j) if drop_first else (i,j-1)
+                else:k,l=(k+1,l) if drop_first else (k,l-1)
+        if not 1<=j-i<=2 or not 1<=l-k<=2:note('large_rewrite');continue
         changed_wrong=before[left[i].start():left[j-1].end()]
         changed_right=after[right[k].start():right[l-1].end()]
-        if not safe_phrase(changed_wrong) or not safe_phrase(changed_right):continue
-        if storage.alias_key(changed_wrong) in COMMON or storage.alias_key(changed_right) in COMMON:continue
+        if not safe_phrase(changed_wrong) or not safe_phrase(changed_right):note('unsafe_word');continue
+        if storage.alias_key(changed_wrong) in COMMON or storage.alias_key(changed_right) in COMMON:note('common_word');continue
         a,b,c,d=name_span(before,after,left,right,i,j,k,l,catalog)
         contextual=(a,b,c,d)!=(i,j,k,l)
         i,j,k,l=a,b,c,d
@@ -96,15 +123,16 @@ def candidates(before,after,catalog):
             stops=[position for mark in ' \n' if (position:=text.find(mark,b))>=0]
             token=text[first:min(stops) if stops else len(text)]
             return any(symbol in token for symbol in '@/\\_`#$=<>{}[]') or bool(re.search(r'\w\.\w',token))
-        if unsafe_context(before,start,end) or unsafe_context(after,new_start,new_end):continue
-        if any(start<b and end>a for a,b in quotes_left) or any(new_start<b and new_end>a for a,b in quotes_right):continue
+        if unsafe_context(before,start,end) or unsafe_context(after,new_start,new_end):note('code_or_link');continue
+        if any(start<b and end>a for a,b in quotes_left) or any(new_start<b and new_end>a for a,b in quotes_right):note('quoted');continue
         wrong=before[start:end];correct=after[new_start:new_end]
-        if not safe_phrase(wrong) or not safe_phrase(correct):continue
+        if not safe_phrase(wrong) or not safe_phrase(correct):note('unsafe_word');continue
         wk=storage.alias_key(wrong);rk=storage.alias_key(correct)
-        if wk==rk or wk in COMMON or rk in COMMON:continue
-        if any(c.isdigit() for c in wrong+correct):continue
+        if wk==rk:note('case_only');continue
+        if wk in COMMON or rk in COMMON:note('common_word');continue
+        if any(c.isdigit() for c in wrong+correct):note('digits');continue
         known=next((row for row in catalog if storage.alias_key(row['value'])==rk),None)
-        if known and (not known['enabled'] or known.get('source')=='wispr-hint'):continue
+        if known and (not known['enabled'] or known.get('source')=='wispr-hint'):note('known_disabled_or_hint');continue
         changed_wk=storage.alias_key(changed_wrong);changed_rk=storage.alias_key(changed_right)
         ratio=SequenceMatcher(None,changed_wk.replace(' ',''),changed_rk.replace(' ','')).ratio()
         ambiguous=changed_wrong.isupper() and len(changed_wrong)<=5 or len(changed_wk)<4 or ratio<.55
@@ -114,9 +142,11 @@ def candidates(before,after,catalog):
             preceding=after[:new_start].rstrip()
             sentence_initial=not preceding or preceding[-1] in '.!?'
             mode='confirm' if ambiguous or sentence_initial else 'repeat'
-        elif len(right[k][0])>=4 and l-k==1 and not ambiguous:
+        # Lowercase word: a soft hint that always needs a click, so a looser
+        # spelling distance is acceptable. Short or unrelated words stay out.
+        elif len(right[l-1][0])>=4 and l-k==1 and len(changed_wk)>=3 and ratio>=.4 and not changed_wrong.isupper():
             mode='hint'
-        else:continue
+        else:note('short_or_unrelated_word');continue
         results.append({'wrong':wrong,'right':known['value'] if known else correct,'mode':mode,'known_id':known['id'] if known else None,
                         'reason':'Spellinghint, alleen na bevestiging; geen vaste vervanging' if mode=='hint' else 'Dubbelzinnige of korte variant' if ambiguous else 'Bekende schrijfwijze' if known else 'Nieuwe naam met woordcontext' if contextual else 'Nieuwe naam of term'})
     return results

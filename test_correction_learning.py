@@ -168,19 +168,157 @@ def test_turned_off_learning_creates_no_worker_or_observation():
     watch.begin(1,(1,),{'original':'x','prefix':'','suffix':''},'one')
     assert calls==[]
 
-def test_provider_timeout_disables_only_learning_and_does_not_spawn_more_workers():
-    calls=[]
+def test_one_slow_read_ends_only_that_session_and_repeated_timeouts_pause_temporarily():
+    import correction_watch as module
+    calls=[];reports=queue.Queue()
     class Pending:
         def result(self,timeout):raise TimeoutError()
         def cancel(self):calls.append('cancel')
     factory=lambda:calls.append('worker') or NS(submit=lambda *_:Pending())
-    watch=Watcher(factory,lambda *_:None,NS(),lambda:True,lambda status:calls.append(status))
-    watch.begin(1,(1,),{'original':'x','prefix':'','suffix':''},'one')
-    for _ in range(100):
-        if watch.stalled:break
-        time.sleep(.005)
-    watch.begin(1,(1,),{'original':'x','prefix':'','suffix':''},'two')
-    assert watch.stalled and calls.count('worker')==1 and 'stalled' in calls
+    watch=Watcher(factory,lambda *_:None,NS(),lambda:True,lambda status:calls.append(status),reports.put)
+    basis={'original':'x','prefix':'','suffix':''}
+    for number in range(module.TIMEOUT_LIMIT):
+        assert not watch.stalled
+        watch.begin(1,(1,),basis,f'd{number}')
+        assert reports.get(timeout=2)['end']=='read_timeout'
+    # Every hung worker is replaced, the third timeout in a row pauses learning.
+    assert watch.stalled and calls.count('worker')==module.TIMEOUT_LIMIT and calls.count('stalled')==1
+    watch.begin(1,(1,),basis,'paused')
+    assert reports.get(timeout=2)['outcome']=='paused' and calls.count('worker')==module.TIMEOUT_LIMIT
+    watch.paused_until=0
+    assert not watch.stalled
+    watch.begin(1,(1,),basis,'resumed')
+    assert reports.get(timeout=2)['end']=='read_timeout' and calls.count('worker')==module.TIMEOUT_LIMIT+1
+
+
+def test_a_successful_read_resets_the_timeout_count(monkeypatch):
+    import correction_watch as module
+    monkeypatch.setattr(module,'POLL_SECONDS',.01)
+    reports=queue.Queue();results=iter([TimeoutError(),TimeoutError(),{'text':'x'},TimeoutError()])
+    class Read:
+        def __init__(self):self.value=next(results)
+        def result(self,timeout):
+            if isinstance(self.value,Exception):raise self.value
+            return self.value
+        def cancel(self):pass
+    watch=Watcher(lambda:NS(submit=lambda *_:Read()),lambda *_:None,NS(),lambda:True,lambda *_:None,reports.put)
+    for number in range(3):
+        watch.begin(1,(1,),{'original':'x','prefix':'','suffix':''},f'd{number}');reports.get(timeout=2)
+    assert watch.timeouts==1 and not watch.stalled
+
+
+def test_whitespace_only_differences_still_give_a_learning_basis():
+    dictated='Ik spreek Lunaaro.\n\nTot morgen.'
+    basis=basis_for_placement('Ik spreek Lunaaro.\nTot morgen. ',dictated,'','')
+    assert basis and basis['squash'] and basis['original']=='Ik spreek Lunaaro.\nTot morgen.'
+    assert own_region(basis,'Ik spreek Lunaro.\n\n  Tot morgen.')=='Ik spreek Lunaro.\nTot morgen.'
+    assert basis_for_placement('Ik spreek iets anders.\nTot morgen.',dictated,'','') is None
+    prefix=basis_for_placement('Hoi, Ik spreek Lunaaro.\nTot morgen.',dictated,'Hoi, ','')
+    assert prefix['prefix']=='Hoi, ' and own_region(prefix,'Hoi, Ik spreek Lunaro.\nTot morgen.')=='Ik spreek Lunaro.\nTot morgen.'
+
+
+def test_session_final_needs_a_short_steady_edit():
+    import correction_watch as module
+    basis={'original':'Ik spreek Lunaaro.','prefix':'','suffix':''}
+    session=Session(basis,0)
+    session.sample({'text':'Ik spreek Luna.'},.2)
+    assert session.sample({'text':''},.3)==('stop','field_cleared') and session.final() is None
+    session=Session(basis,0)
+    session.sample({'text':'Ik spreek Lunaro.'},.2);session.sample({'text':'Ik spreek Lunaro.'},.2+module.SEND_QUIET_SECONDS)
+    assert session.final()=='Ik spreek Lunaro.'
+    session=Session(basis,0)
+    assert session.sample({'text':'Ik spreek Lunaro.'},.2)[0]=='wait' and session.sample({'text':'Ik spreek Lunaro.'},2)[0]=='stable'
+    assert session.final() is None # already evaluated
+
+
+def run_watch(monkeypatch,texts,basis=None,catalog_name=False):
+    """Feed fictional field reads in order; the last read repeats."""
+    import correction_watch as module
+    monkeypatch.setattr(module,'POLL_SECONDS',.01);monkeypatch.setattr(module,'SEND_QUIET_SECONDS',.03)
+    if catalog_name:name()
+    texts=list(texts);notices=queue.Queue();reports=queue.Queue()
+    def submit(fn,*args):
+        future=Future();value=texts.pop(0) if len(texts)>1 else texts[0]
+        future.set_result(None if value is None else {'text':value});return future
+    repo=Repository();watch=Watcher(lambda:NS(submit=submit),lambda *_:None,repo,lambda:True,notices.put,reports.put)
+    watch.begin(10,(2,),basis or {'original':'Ik spreek Lunaaro morgen.','prefix':'','suffix':''},'one')
+    report=reports.get(timeout=6)
+    proposals=[]
+    while not notices.empty():
+        notice=notices.get()
+        if isinstance(notice,dict) and notice['kind']=='proposal':proposals.append(notice['proposal'])
+    return watch,repo,report,proposals
+
+
+def test_correcting_and_sending_quickly_still_offers_the_last_edit(monkeypatch):
+    texts=['Ik spreek Lunaaro morgen.']+['Ik spreek Alpana morgen.']*6+['']
+    watch,repo,report,proposals=run_watch(monkeypatch,texts)
+    assert report['end']=='field_cleared' and report['final'] and report['proposed']==1
+    case=repo.list()[0];assert case['state']=='pending' and case['right']=='Alpana'
+    proposal=proposals[-1];assert proposal['detached'] and proposal['final'] and watch.is_current(proposal)
+    assert watch.request_review(proposal,'accept')
+    deadline=time.monotonic()+2
+    while time.monotonic()<deadline and repo.list()[0]['state']!='learned':time.sleep(.01)
+    assert repo.list()[0]['state']=='learned'
+
+
+def test_known_name_learned_before_sending_shows_an_undo_card(monkeypatch):
+    texts=['Ik spreek Lunaaro morgen.']+['Ik spreek Lunaro morgen.']*6+['']
+    watch,repo,report,proposals=run_watch(monkeypatch,texts,catalog_name=True)
+    assert report['learned']==1 and repo.list()[0]['state']=='learned'
+    card=proposals[-1];assert card['state']=='learned' and card['detached']
+    assert watch.request_review(card,'undo')
+    deadline=time.monotonic()+2
+    while time.monotonic()<deadline and repo.list()[0]['state']!='undone':time.sleep(.01)
+    assert repo.list()[0]['state']=='undone'
+    from personalization import dictionary_replace
+    assert dictionary_replace('Lunaaro komt.')=='Lunaaro komt.'
+
+
+def test_half_typed_word_before_sending_is_not_proposed(monkeypatch):
+    watch,repo,report,proposals=run_watch(monkeypatch,['Ik spreek Lunaaro morgen.','Ik spreek Alp morgen.',''])
+    assert report['end']=='field_cleared' and not report['final'] and repo.list()==[] and proposals==[]
+
+
+def test_late_basis_comes_from_the_first_own_read(monkeypatch):
+    spec={'pending':True,'dictated':'Ik spreek Lunaaro morgen.','prefix':'','suffix':''}
+    texts=['','Ik spreek Lunaaro morgen.']+['Ik spreek Alpana morgen.']*6+['']
+    watch,repo,report,proposals=run_watch(monkeypatch,texts,basis=spec)
+    assert report['basis']=='late' and repo.list()[0]['right']=='Alpana'
+    watch,repo,report,proposals=run_watch(monkeypatch,['Totaal iets anders.'],basis=spec)
+    assert report['end']=='no_basis'
+
+
+def test_learning_report_never_contains_text(monkeypatch,tmp_path):
+    from insertion_log import write_learning,prune_reports
+    watch,repo,report,proposals=run_watch(monkeypatch,['Ik spreek Lunaaro morgen.']+['Ik spreek Alpana morgen.']*6+[''])
+    write_learning(tmp_path,{**report,'text':'Ik spreek Alpana morgen.'})
+    line=(tmp_path/'desktop-learning.jsonl').read_text(encoding='utf-8')
+    assert 'Alpana' not in line and 'Lunaaro' not in line and json.loads(line)['end']=='field_cleared'
+    prune_reports(tmp_path,force=True)
+    assert json.loads((tmp_path/'desktop-learning.jsonl').read_text(encoding='utf-8'))['recording_id']=='one'
+
+
+def test_one_removed_word_elsewhere_no_longer_cancels_a_correction():
+    name();reasons=[]
+    items=candidates('Ik spreek eigenlijk Lunaaro morgen.','Ik spreek Lunaro morgen.',storage.entries('dictionary'),reasons)
+    assert [(i['wrong'],i['right']) for i in items]==[('Lunaaro','Lunaro')]
+    items=candidates('Ik spreek de Lunaaro morgen.','Ik spreek Lunaro morgen.',storage.entries('dictionary'))
+    assert [(i['wrong'],i['right'],i['mode']) for i in items]==[('Lunaaro','Lunaro','auto')]
+    items=candidates('Uh ik spreek Lunaaro morgen graag.','Ik spreek Lunaro morgen.',storage.entries('dictionary'),reasons)
+    assert [(i['wrong'],i['right']) for i in items]==[('Lunaaro','Lunaro')] and 'words_added_or_removed' in reasons
+
+
+def test_skipped_corrections_leave_a_reason_code():
+    reasons=[];assert candidates('Het is morgen klaar.','Het is vrijdag klaar.',[],reasons)==[] and reasons==['common_word']
+    reasons=[];assert candidates('Het model A3B draait.','Het model A4B draait.',[],reasons)==[] and reasons==['digits']
+    reasons=[];candidates('Ik zie kat.','Ik zie hond.',[],reasons);assert reasons==['short_or_unrelated_word']
+
+
+def test_lowercase_spelling_with_moderate_distance_becomes_a_hint():
+    items=candidates('De meel is verstuurd.','De mail is verstuurd.',[])
+    assert len(items)==1 and items[0]['mode']=='hint'
+    assert candidates('De tafel is klaar.','De agenda is klaar.',[])==[]
 
 def test_learning_api_respects_origin_and_accept_ignore_undo():
     name();repo=Repository();repo.observe('one',change('Ik spreek XYZ.','Ik spreek Lunaro.'))

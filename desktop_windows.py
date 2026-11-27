@@ -65,11 +65,62 @@ _next_hook=api(user,'CallNextHookEx',[W.HANDLE,C.c_int,W.WPARAM,W.LPARAM],LRESUL
 _unhook=api(user,'UnhookWindowsHookEx',[W.HANDLE],W.BOOL)
 _module=api(kernel,'GetModuleHandleW',[W.LPCWSTR],W.HMODULE)
 
+PHYSICAL_MODIFIERS=(0xA0,0xA1,0xA2,0xA3,0xA4,0xA5,0x5B,0x5C)
+def chord_held(value):
+    """True while exactly this shortcut is physically down, read from Windows key state, not from our hook."""
+    _,mask,vk,_=shortcut(value);present=0
+    for k,bit in ((0x11,2),(0x12,1),(0x10,4),(0x5B,8),(0x5C,8)):
+        if key_state(k)&0x8000:present|=bit
+    return present==mask and (not vk or bool(key_state(vk)&0x8000))
+
 class Hotkeys:
     def __init__(self,events,key):
         self.events=events;self.key=key;self.thread_id=0;self.commands=queue.Queue();self.registered=False
-        self.hook=None;self.hook_callback=None;self.main_id=1
-        threading.Thread(target=self.run,daemon=True).start()
+        self.hook=None;self.hook_callback=None;self.main_id=1;self.last_event=0.0;self.rehooks=0
+        self.last_physical=0.0;self.last_injected=0.0;self.chord=None;self.rehook_done=0.0
+        self.thread=threading.Thread(target=self.run,daemon=True);self.thread.start()
+
+    def diagnostics(self):
+        """Key-free hook state for the gesture log: no key codes, no text."""
+        now=time.monotonic();chord=self.chord
+        age=lambda t:round(now-t,2) if t else None
+        return {'event_age_s':age(self.last_event),'physical_age_s':age(self.last_physical),
+                'injected_age_s':age(self.last_injected),'rehooks':self.rehooks,
+                'chord_active':bool(chord and chord.active),'chord_blocked':bool(chord and chord.blocked),
+                'chord_keys':len(chord.down) if chord else None}
+
+    def _install(self,chord):
+        self.chord=chord
+        def receive(code,message,data):
+            if code==0 and message in (0x100,0x101,0x104,0x105):
+                self.last_event=time.monotonic()
+                item=C.cast(data,C.POINTER(KBDLL)).contents
+                if item.flags&0x10:self.last_injected=self.last_event
+                else:self.last_physical=self.last_event
+                edge=chord.feed(item.vk,message in (0x100,0x104),bool(item.flags&0x10))
+                if edge:self.events.put(('gesture',edge,time.monotonic()))
+            return _next_hook(None,code,message,data)
+        callback=HOOKPROC(receive)
+        return _set_hook(13,callback,_module(None),0),callback
+
+    def rehook(self):
+        """Windows silently removes a low-level hook whose callback once answered too slowly.
+        Install a fresh hook; if the shortcut is held right now, continue that press."""
+        if not self.registered:return False
+        _,mask,vk,_=shortcut(self.key)
+        held=lambda k:bool(key_state(k)&0x8000)
+        chord=ShortcutEdges(mask,vk,held)
+        chord.down={k for k in PHYSICAL_MODIFIERS+((vk,) if vk else ()) if held(k)}
+        exact=chord_held(self.key)
+        chord.active=exact
+        new_hook,callback=self._install(chord)
+        if not new_hook:
+            self.events.put(('hook_restored',False,False));return False
+        if self.hook:_unhook(self.hook)
+        self.hook=new_hook;self.hook_callback=callback;self.rehooks+=1;self.rehook_done=time.monotonic()
+        self.events.put(('hook_restored',True,exact))
+        if exact:self.events.put(('gesture','down',time.monotonic()))
+        return True
 
     def activate(self,value):
         """Prepare replacement first, release previous shortcut only after success."""
@@ -85,14 +136,7 @@ class Hotkeys:
         # Only modifiers: some devices report keys such as Numpad 4/5 as held forever, and no key-up ever follows.
         chord.down={k for k in VK_MOD if k not in (0x10,0x11,0x12) and held(k)}
         chord.blocked=bool(chord.down)
-        def receive(code,message,data):
-            if code==0 and message in (0x100,0x101,0x104,0x105):
-                item=C.cast(data,C.POINTER(KBDLL)).contents
-                edge=chord.feed(item.vk,message in (0x100,0x104),bool(item.flags&0x10))
-                if edge:self.events.put(('gesture',edge,time.monotonic()))
-            return _next_hook(None,code,message,data)
-        callback=HOOKPROC(receive)
-        new_hook=_set_hook(13,callback,_module(None),0)
+        new_hook,callback=self._install(chord)
         if not new_hook:
             if vk:unregister(None,new_id)
             return False
@@ -121,6 +165,7 @@ class Hotkeys:
                     if action=='escape':
                         if value:register(None,2,0x4000,0x1B)
                         else:unregister(None,2)
+                    elif action=='rehook':self.rehook()
                     elif action=='change':
                         try:success=self.activate(value)
                         except ValueError:success=False
@@ -189,6 +234,7 @@ class Target:
     details:dict=field(default_factory=dict)
     learning_requested:bool=False
     learning_basis:dict|None=None
+    learning_spec:dict|None=None
 
 def edit_selection(hwnd):
     start=W.DWORD();end=W.DWORD();result=SIZE()
@@ -391,6 +437,8 @@ def verify_target(uia,U,t,text):
         if getattr(t,'learning_requested',False):
             from correction_learning import basis_for_placement
             t.learning_basis=basis_for_placement(actual,text,t.prefix,t.suffix)
+            # Some editors expose the pasted text only after this read; the watcher retries briefly.
+            t.learning_spec={'pending':True,'dictated':text,'prefix':t.prefix,'suffix':t.suffix}
         t.details.update(expected_length=len(expected),actual_length=len(actual))
         dictated=norm(text).rstrip('\n')
         t.details.update(whole_field_equals_dictation=actual==dictated,

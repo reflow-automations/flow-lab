@@ -668,13 +668,15 @@ class NativeApp:
         ttk.Label(head,text='Geselecteerde tekst',style='CardTitle.TLabel').pack(side='left')
         ttk.Button(head,text='Kopiëren',style='Primary.TButton',command=lambda:self.copy(self.history_text.get('1.0','end-1c'))).pack(side='right')
         self.history_text=text_box(detail,6);self.history_text.pack(fill='both',expand=True,pady=(10,6))
+        self.history_warning=tk.StringVar()
+        ttk.Label(detail,textvariable=self.history_warning,style='Muted.TLabel',foreground=WARN,wraplength=760).pack(anchor='w',pady=(0,6))
         self.history_raw=tk.StringVar();ttk.Label(detail,textvariable=self.history_raw,style='Muted.TLabel',wraplength=760).pack(anchor='w')
 
     def load_history(self,reset=True):
         if reset:
             self.history_generation+=1;self.history_offset=0;self.history_rows.clear()
             self.history_tree.delete(*self.history_tree.get_children())
-            set_text(self.history_text,'');self.history_raw.set('')
+            set_text(self.history_text,'');self.history_raw.set('');self.history_warning.set('')
         generation=self.history_generation;offset=self.history_offset
         def loaded(data,error):
             if error or generation!=self.history_generation:return
@@ -689,6 +691,7 @@ class NativeApp:
         selected=self.history_tree.selection()
         if not selected:return
         row=self.history_rows[selected[0]];set_text(self.history_text,row['text'])
+        self.history_warning.set(row.get('metadata',{}).get('warning') or '')
         self.history_raw.set('Oorspronkelijk: '+row['raw'][:220])
 
 class LibraryEditor:

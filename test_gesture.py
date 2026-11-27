@@ -84,6 +84,117 @@ def test_device_key_stuck_down_is_not_seeded(monkeypatch):
     press(0xA2,True);press(0x5B,True)
     assert hotkeys.events.get_nowait()[:2]==('gesture','down')
 
+def _hotkeys_with_fake_hook(monkeypatch,held):
+    import desktop_windows as w
+    monkeypatch.setattr(w,'key_state',lambda k:-32768 if k in held else 0)
+    monkeypatch.setattr(w,'register',lambda *_:True)
+    monkeypatch.setattr(w,'_unhook',lambda *_:True)
+    monkeypatch.setattr(w,'_next_hook',lambda *_:0)
+    hooks=[]
+    monkeypatch.setattr(w,'_set_hook',lambda kind,callback,*_:hooks.append(callback) or len(hooks))
+    hotkeys=w.Hotkeys.__new__(w.Hotkeys);hotkeys.events=queue.Queue();hotkeys.registered=False;hotkeys.key=None
+    hotkeys.hook=None;hotkeys.last_event=0.0;hotkeys.rehooks=0
+    assert hotkeys.activate('ctrl-win')
+    def press(vk,down,hook=-1):
+        item=w.KBDLL(vk,0,0,0,0);hooks[hook](0,0x100 if down else 0x101,C.addressof(item))
+        (held.add if down else held.discard)(vk)
+        if vk in (0xA2,0xA3):(held.add if down else held.discard)(0x11)
+    return hotkeys,hooks,press
+
+def test_rehook_continues_a_press_the_dead_hook_missed(monkeypatch):
+    held=set()
+    hotkeys,hooks,press=_hotkeys_with_fake_hook(monkeypatch,held)
+    held.update({0xA2,0x11,0x5B})  # pressed while Windows had dropped our hook: no callback ran
+    assert hotkeys.rehook() and len(hooks)==2 and hotkeys.hook==2
+    assert hotkeys.events.get_nowait()==('hook_restored',True,True)
+    assert hotkeys.events.get_nowait()[:2]==('gesture','down')
+    press(0x5B,False)
+    assert hotkeys.events.get_nowait()[:2]==('gesture','up')
+    press(0xA2,False);press(0xA2,True);press(0x5B,True)
+    assert hotkeys.events.get_nowait()[:2]==('gesture','down')
+
+def test_rehook_while_idle_does_not_start_dictation(monkeypatch):
+    held=set()
+    hotkeys,hooks,press=_hotkeys_with_fake_hook(monkeypatch,held)
+    assert hotkeys.rehook()
+    assert hotkeys.events.get_nowait()==('hook_restored',True,False) and hotkeys.events.empty()
+    press(0xA2,True);press(0x5B,True)
+    assert hotkeys.events.get_nowait()[:2]==('gesture','down') and hotkeys.last_event>0
+
+def test_helper_repairs_hook_only_when_press_went_unseen(monkeypatch):
+    import desktop_helper as d
+    import desktop_windows as w
+    clock=[100.0];monkeypatch.setattr(d.time,'monotonic',lambda:clock[0])
+    held=[True];monkeypatch.setattr(w,'chord_held',lambda key:held[0])
+    commands=[];logged=[]
+    hotkeys=NS(registered=True,key='ctrl-win',last_event=10.0,rehook_done=0.0,thread=NS(is_alive=lambda:True),
+               command=lambda action,value:commands.append(action))
+    app=NS(test=False,state='idle',hotkeys=hotkeys,gesture=DictationGesture(),settings_are_open=lambda:False,
+           log_gesture=lambda event,result,*_:logged.append((event,result)))
+    check=lambda:d.Desktop.check_hook(app)
+    check();assert commands==[]           # first sight of the press
+    clock[0]+=0.1;check();assert commands==[]  # give the hook a moment
+    clock[0]+=0.1;check()
+    assert commands==['rehook'] and logged==[('hook_silent','rehook')]
+    hotkeys.rehook_done=clock[0];app.rehook_sent=None
+    clock[0]+=0.1;check();assert commands==['rehook']  # once per press
+    held[0]=False;check();held[0]=True
+    app.last_edge=clock[0]                # this press reached us as a chord edge
+    check();clock[0]+=0.2;check()
+    assert commands==['rehook']
+
+def test_helper_repairs_live_hook_that_sees_keys_but_not_the_chord(monkeypatch):
+    import desktop_helper as d
+    import desktop_windows as w
+    clock=[100.0];monkeypatch.setattr(d.time,'monotonic',lambda:clock[0])
+    monkeypatch.setattr(w,'chord_held',lambda key:True)
+    commands=[];logged=[]
+    hotkeys=NS(registered=True,key='ctrl-win',last_event=100.0,rehook_done=0.0,thread=NS(is_alive=lambda:True),
+               command=lambda action,value:commands.append(action))
+    app=NS(test=False,state='idle',hotkeys=hotkeys,gesture=DictationGesture(),settings_are_open=lambda:False,
+           log_gesture=lambda event,result,*_:logged.append((event,result)))
+    d.Desktop.check_hook(app);clock[0]+=0.2;d.Desktop.check_hook(app)
+    assert commands==['rehook'] and logged==[('chord_unseen','rehook')]
+
+def test_helper_replaces_hotkey_thread_that_ignores_rehook(monkeypatch):
+    import desktop_helper as d
+    import desktop_windows as w
+    clock=[100.0];monkeypatch.setattr(d.time,'monotonic',lambda:clock[0])
+    monkeypatch.setattr(w,'chord_held',lambda key:False)
+    made=[];monkeypatch.setattr(w,'Hotkeys',lambda events,key:made.append(key) or NS(registered=False))
+    logged=[]
+    hotkeys=NS(registered=True,key='ctrl-win',last_event=0.0,rehook_done=0.0,thread=NS(is_alive=lambda:True))
+    app=NS(test=False,state='idle',hotkeys=hotkeys,events=None,config={'hotkey':'ctrl-win'},rehook_sent=100.0,
+           gesture=DictationGesture(),settings_are_open=lambda:False,
+           log_gesture=lambda event,result,*_:logged.append((event,result)))
+    clock[0]+=1.0;d.Desktop.check_hook(app);assert made==[]
+    clock[0]+=1.0;d.Desktop.check_hook(app)
+    assert made==['ctrl-win'] and logged==[('hotkey_thread','stuck_restart')] and hotkeys.registered is False
+
+def test_hook_diagnostics_hold_no_key_codes(monkeypatch):
+    held=set()
+    hotkeys,hooks,press=_hotkeys_with_fake_hook(monkeypatch,held)
+    hotkeys.last_physical=hotkeys.last_injected=0.0
+    press(0xA2,True)
+    info=hotkeys.diagnostics()
+    assert info['physical_age_s'] is not None and info['injected_age_s'] is None
+    assert set(info)=={'event_age_s','physical_age_s','injected_age_s','rehooks','chord_active','chord_blocked','chord_keys'}
+
+def test_chord_blocked_by_extra_key_is_reported_once():
+    edge=ShortcutEdges(10)
+    assert edge.feed(0x41,True) is None and edge.feed(0xA2,True) is None
+    assert edge.feed(0x5B,True)=='blocked'
+    assert edge.feed(0x5B,True) is None
+    for vk in (0x5B,0xA2,0x41):assert edge.feed(vk,False) is None
+    assert edge.feed(0xA2,True) is None and edge.feed(0x5B,True)=='down'
+
+def test_short_press_without_text_explains_itself():
+    import desktop_helper as d
+    events=queue.Queue();session=NS(ident=1,pcm=bytearray(9600),cancel=threading.Event(),paste_sent=False,target=None)
+    app=NS(events=events,record_insertion=lambda *_:None)
+    d.Desktop.insert(app,session,{'text':''})
+    assert 'Te kort ingedrukt' in events.get_nowait()[3]
+
 def test_injected_edges_ignored():
     edge=ShortcutEdges(10)
     assert all(edge.feed(k,d,True) is None for k,d in [(0xA2,True),(0x5B,True),(0xA2,False)])

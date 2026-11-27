@@ -29,7 +29,7 @@ VK_MOD={0x10:4,0xA0:4,0xA1:4,0x11:2,0xA2:2,0xA3:2,0x12:1,0xA4:1,0xA5:1,0x5B:8,0x
 class ShortcutEdges:
     """Report physical chord down/up/cancel; never store text or repeat events."""
     def __init__(self,mask,key=0,physical=None):
-        self.mask=mask;self.key=key;self.down=set();self.active=False;self.blocked=False
+        self.mask=mask;self.key=key;self.down=set();self.active=False;self.blocked=False;self.reported=False
         self.physical=physical
 
     def feed(self,vk,is_down,injected=False):
@@ -50,7 +50,9 @@ class ShortcutEdges:
         if exact and not was_active:self.active=True;event='down'
         elif was_active and not exact:
             self.active=False;event='cancel' if self.blocked else 'up'
-        if not self.down:self.blocked=False
+        elif is_down and self.blocked and not self.reported and present==self.mask and (not self.key or self.key in self.down):
+            self.reported=True;event='blocked'
+        if not self.down:self.blocked=False;self.reported=False
         return event
 
 class ModifierChord:
